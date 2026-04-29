@@ -7,30 +7,12 @@ PURPLE_LIGHT='\033[5;35m'
 RESET='\033[0m'
 
 # --- НАСТРОЙКИ ПРОКСИ ---
-# Прокси для процесса установки и работы бота
 PROXY_IP="23.229.83.176"
 PROXY_PORT="9846"
 PROXY_USER="ZbYQqr"
 PROXY_PASS="M9Ndfk"
-# Строка для конфигурации (формат curl/wget)
 PROXY_STRING="socks5://${PROXY_USER}:${PROXY_PASS}@${PROXY_IP}:${PROXY_PORT}"
-# Строка для systemd (формат ALL_PROXY)
 SYSTEMD_PROXY="socks5://${PROXY_USER}:${PROXY_PASS}@${PROXY_IP}:${PROXY_PORT}"
-
-# Включаем прокси для текущей сессии установки (для apt/wget/curl)
-# Сначала обновим списки и поставим proxychains, чтобы wget/curl работали через socks5
-sudo apt update
-sudo apt install -y proxychains4
-
-# Настроим proxychains4 (простейший конфиг)
-sudo sed -i 's/^socks4.*/#&/' /etc/proxychains4.conf
-echo "socks5 $PROXY_IP $PROXY_PORT $PROXY_USER $PROXY_PASS" | sudo tee -a /etc/proxychains4.conf
-
-# Создаем алиасы для использования прокси в этом скрипте
-shopt -s expand_aliases
-alias wget='proxychains4 -q wget'
-alias curl='proxychains4 -q curl'
-alias apt='apt'
 
 start_process_line="${PURPLE_LIGHT}################################################################################"
 end_process_line="################################################################################${RESET}"
@@ -70,9 +52,9 @@ clear
 echo -e "${start_process_line}\nДобавляю репозитории...\n${end_process_line}"
 
 # 1
+# apt update запускаем без прокси, но если упадет - продолжаем, так как репозитории Ubuntu обычно доступны
 if ! sudo apt update ; then
   echo -e "${start_process_line}\nПроизошла ошибка при обновлении списка пакетов. (1/${commands})\n${end_process_line}"
-  # Не выходим, так как proxychains может выдавать ошибку таймаута, но пакеты могут обновиться
 fi
 
 #2
@@ -90,8 +72,8 @@ case $distro_version in
   "11")
     if ! sudo apt install -y gnupg ; then exit 2; fi
     if ! sudo apt-key adv --keyserver keyserver.ubuntu.com --recv-keys BA6932366A755776 ; then exit 2; fi
-    # Используем proxychains для добавления репозитория, если сеть закрыта
-    if ! sudo proxychains4 -q add-apt-repository -s "deb https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu focal main" ; then exit 2; fi
+    # Передаем переменную окружения https_proxy прямо в sudo, так как proxychains удален
+    if ! sudo https_proxy="$PROXY_STRING" add-apt-repository -s "deb https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu focal main" ; then exit 2; fi
     sudo tee /etc/apt/preferences.d/10deadsnakes-ppa >/dev/null <<EOF
 Package: *
 Pin: release o=LP-PPA-deadsnakes
@@ -99,7 +81,8 @@ Pin-Priority: 100
 EOF
     ;;
   *)
-    if ! sudo proxychains4 -q add-apt-repository -y ppa:deadsnakes/ppa ; then exit 2; fi
+    # Передаем переменную окружения https_proxy прямо в sudo
+    if ! sudo https_proxy="$PROXY_STRING" add-apt-repository -y ppa:deadsnakes/ppa ; then exit 2; fi
     ;;
 esac
 
@@ -157,31 +140,55 @@ if ! sudo -u $username /home/$username/pyvenv/bin/python -m pip install --upgrad
 if ! sudo chown -hR $username:$username /home/$username/pyvenv ; then exit 2; fi
 
 clear
-echo -e "$start_process_line\nУстанавливаю FunPayCardinal (Ваша версия)...\n$end_process_line}"
+echo -e "$start_process_line\nУстанавливаю FunPayCardinal (Ваша версия)...\n$end_process_line"
 
 #13
 if ! sudo mkdir -p "/home/$username/fpc-install"; then exit 2; fi
 
-# --- ИЗМЕНЕННЫЙ РЕПОЗИТОРИЙ ---
+# --- ИЗМЕНЕННЫЙ РЕПОЗИТОРИЙ (Ваш патч) ---
 gh_repo="no-krul-tepes/fp"
-LOCATION=$(curl -sS https://api.github.com/repos/$gh_repo/releases/latest | grep "zipball_url" | awk '{ print $2 }' | sed 's/,$//' | sed 's/"//g' )
 
-# Если релизов нет, берем основной архив (на случай, если это форк без релизов)
+CURL_PROXY="socks5h://${PROXY_USER}:${PROXY_PASS}@${PROXY_IP}:${PROXY_PORT}"
+
+LOCATION=$(curl -4 \
+--retry 20 \
+--retry-delay 3 \
+--connect-timeout 15 \
+--proxy "$CURL_PROXY" \
+-sS https://api.github.com/repos/$gh_repo/releases/latest | \
+grep "zipball_url" | awk '{ print $2 }' | sed 's/,$//' | sed 's/"//g')
+
+# Если релизов нет, берем основной архив
 if [ -z "$LOCATION" ]; then
     LOCATION="https://github.com/$gh_repo/archive/refs/heads/main.zip"
 fi
 
 #14
-if ! sudo curl -L $LOCATION -o /home/$username/fpc-install/fpc.zip ; then
+if ! sudo curl -4 \
+--retry 20 \
+--retry-delay 3 \
+--connect-timeout 15 \
+--proxy "$CURL_PROXY" \
+-L "$LOCATION" \
+-o /home/$username/fpc-install/fpc.zip ; then
+
   echo "Ошибка скачивания. Пытаюсь через git clone..."
+
   sudo apt install -y git
-  sudo proxychains4 -q git clone https://github.com/$gh_repo.git /home/$username/fpc-install/repo
+
+  sudo git \
+  -c http.proxy="$CURL_PROXY" \
+  -c https.proxy="$CURL_PROXY" \
+  clone https://github.com/$gh_repo.git /home/$username/fpc-install/repo
+
   if [ -d "/home/$username/fpc-install/repo" ]; then
-     # Если качали гитом, структура папок другая
+
      sudo mkdir -p "/home/$username/FunPayCardinal"
+
      sudo cp -r /home/$username/fpc-install/repo/* /home/$username/FunPayCardinal/
-     # Перепрыгиваем на этап настройки прав (пропускаем распаковку zip)
+
      skip_unzip=true
+
   else
     exit 2
   fi
@@ -201,11 +208,28 @@ fi
 #19
 if ! sudo chown -hR $username:$username /home/$username/FunPayCardinal ; then exit 2; fi
 
-#20
-# Добавляем PySocks для работы Python с прокси
-sudo -u $username /home/$username/pyvenv/bin/pip install pysocks
+#20 (Ваш патч pip)
+PIP_PROXY="socks5h://${PROXY_USER}:${PROXY_PASS}@${PROXY_IP}:${PROXY_PORT}"
 
-if ! sudo -u $username /home/$username/pyvenv/bin/pip install -U -r /home/$username/FunPayCardinal/requirements.txt ; then exit 2; fi
+sleep 5
+
+sudo -u $username /home/$username/pyvenv/bin/pip install \
+--proxy "$PIP_PROXY" \
+--retries 20 \
+--timeout 120 \
+--prefer-binary \
+PySocks
+
+sleep 5
+
+if ! sudo -u $username /home/$username/pyvenv/bin/pip install \
+--proxy "$PIP_PROXY" \
+--retries 20 \
+--timeout 120 \
+--prefer-binary \
+-U -r /home/$username/FunPayCardinal/requirements.txt ; then
+  exit 2
+fi
 
 clear
 echo -e "$start_process_line\nСоздаю ссылку на файл фонового процесса...\n${end_process_line}"
@@ -214,7 +238,6 @@ echo -e "$start_process_line\nСоздаю ссылку на файл фонов
 if ! sudo ln -sf /home/$username/FunPayCardinal/FunPayCardinal@.service /etc/systemd/system/FunPayCardinal@.service ; then exit 2; fi
 
 # --- НАСТРОЙКА ПРОКСИ В SYSTEMD ---
-# Создаем drop-in файл для переопределения переменных окружения
 sudo mkdir -p /etc/systemd/system/FunPayCardinal@$username.service.d
 sudo tee /etc/systemd/system/FunPayCardinal@$username.service.d/proxy.conf > /dev/null <<EOL
 [Service]
